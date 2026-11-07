@@ -33,6 +33,19 @@ enum Decision {
     Timeout,
     /// 被更新的审批取代（并行工具调用），自动按拒绝处理
     Superseded,
+    /// 被用户停止（点了「🛑 停止」）
+    Stopped,
+}
+
+/// 审批决定的结果：通过 oneshot 传给等待中的工具
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Verdict {
+    Approved,
+    Denied,
+    /// 用户点了停止按钮：应取消本轮
+    Stopped,
+    /// 审批超时（按拒绝处理）
+    Timeout,
 }
 
 fn decision_label(d: Decision) -> &'static str {
@@ -41,6 +54,7 @@ fn decision_label(d: Decision) -> &'static str {
         Decision::Denied => "❌",
         Decision::Timeout => "⏰",
         Decision::Superseded => "🔀",
+        Decision::Stopped => "⛔",
     }
 }
 
@@ -61,6 +75,8 @@ struct ChatLog {
     entries: Vec<Entry>,
     /// 是否已追加「本轮结束」尾注；新一轮的首次审批会另起一条日志消息
     finished: bool,
+    /// 是否已被用户停止（「⛔ 已停止」尾注）
+    stopped: bool,
 }
 
 impl ChatLog {
@@ -69,13 +85,14 @@ impl ChatLog {
             message_id: MessageId(0),
             entries: Vec::new(),
             finished: false,
+            stopped: false,
         }
     }
 }
 
 /// 渲染日志文本与当前按钮对应的审批 id（无待审批项时为 None）。
 /// 每条记录的详情全量渲染；长度控制由 `request_approval` 负责（超限时冻结当前消息、另起一条）。
-fn render_log(entries: &[Entry], finished: bool) -> (String, Option<String>) {
+fn render_log(entries: &[Entry], finished: bool, stopped: bool) -> (String, Option<String>) {
     let mut pending: Option<String> = None;
     let mut lines: Vec<String> = vec!["🔧 审批日志".to_string(), String::new()];
     for (i, e) in entries.iter().enumerate() {
@@ -99,7 +116,10 @@ fn render_log(entries: &[Entry], finished: bool) -> (String, Option<String>) {
         lines.push(String::new());
         lines.push("是否放行？".to_string());
     }
-    if finished {
+    if stopped {
+        lines.push(String::new());
+        lines.push(format!("⛔ 已停止，共 {} 次审批", entries.len()));
+    } else if finished {
         lines.push(String::new());
         lines.push(format!("🏁 本轮结束，共 {} 次审批", entries.len()));
     }
@@ -121,6 +141,7 @@ fn detail_budget(tool: &str) -> usize {
             pending_id: Some(String::new()),
             decision: None,
         }],
+        false,
         false,
     )
     .0
@@ -154,17 +175,30 @@ fn split_detail(detail: &str, budget: usize) -> Vec<String> {
     chunks
 }
 
-/// 按钮键盘：有待审批项则带「同意 / 拒绝」，空键盘 = 摘掉按钮
+/// 停止按钮的回调数据（chat 从回调消息本身取）
+pub const STOP_CALLBACK: &str = "stop:0";
+
+/// 按钮键盘：有待审批项则带「同意 / 拒绝」+「🛑 停止」，空键盘 = 摘掉按钮
 fn keyboard_for(pending_id: Option<&str>) -> InlineKeyboardMarkup {
     match pending_id {
-        Some(id) => InlineKeyboardMarkup::new([[
-            InlineKeyboardButton::callback("✅ 同意", format!("approve:{id}")),
-            InlineKeyboardButton::callback("❌ 拒绝", format!("deny:{id}")),
-        ]]),
+        Some(id) => InlineKeyboardMarkup {
+            inline_keyboard: vec![
+                vec![
+                    InlineKeyboardButton::callback("✅ 同意", format!("approve:{id}")),
+                    InlineKeyboardButton::callback("❌ 拒绝", format!("deny:{id}")),
+                ],
+                vec![InlineKeyboardButton::callback("🛑 停止", STOP_CALLBACK)],
+            ],
+        },
         None => InlineKeyboardMarkup {
             inline_keyboard: vec![],
         },
     }
+}
+
+/// 只带停止按钮的键盘：挂到「🤔 思考中…」占位消息上，模型生成阶段也能停
+pub fn stop_keyboard() -> InlineKeyboardMarkup {
+    InlineKeyboardMarkup::new([[InlineKeyboardButton::callback("🛑 停止", STOP_CALLBACK)]])
 }
 
 /// 按钮点击的处理结果
@@ -183,9 +217,11 @@ pub enum ResolveOutcome {
 #[derive(Clone, Default)]
 pub struct ApprovalManager {
     next_id: Arc<AtomicU64>,
-    pending: Arc<Mutex<HashMap<String, oneshot::Sender<bool>>>>,
+    pending: Arc<Mutex<HashMap<String, oneshot::Sender<Verdict>>>>,
     /// 每个 chat 的审批日志（合并消息）
     logs: Arc<Mutex<HashMap<ChatId, ChatLog>>>,
+    /// 停止标志：用户点「🛑 停止」后置位；hook 在下一次工具 dispatch 时返回 stop 取消本轮
+    stopped: Arc<Mutex<HashMap<ChatId, bool>>>,
 }
 
 impl ApprovalManager {
@@ -194,9 +230,9 @@ impl ApprovalManager {
     }
 
     /// 注册一个待审批项，返回审批 id 和等待用户决定的 receiver。
-    pub async fn register(&self) -> (String, oneshot::Receiver<bool>) {
+    pub async fn register(&self) -> (String, oneshot::Receiver<Verdict>) {
         let id = self.next_id.fetch_add(1, Ordering::Relaxed).to_string();
-        let (tx, rx) = oneshot::channel();
+        let (tx, rx) = oneshot::channel::<Verdict>();
         self.pending.lock().await.insert(id.clone(), tx);
         (id, rx)
     }
@@ -233,13 +269,15 @@ impl ApprovalManager {
         });
         // 通过 oneshot 把决定传给等待中的工具，并摘掉待审批项防重复点击。
         // send 失败只可能是超时竞态（rx 已丢），记录已标记，展示仍正确
-        let _ = self
-            .pending
-            .lock()
-            .await
-            .remove(id)
-            .is_some_and(|tx| tx.send(approve).is_ok());
-        let (text, pending) = render_log(&log.entries, log.finished);
+        let _ = self.pending.lock().await.remove(id).is_some_and(|tx| {
+            tx.send(if approve {
+                Verdict::Approved
+            } else {
+                Verdict::Denied
+            })
+            .is_ok()
+        });
+        let (text, pending) = render_log(&log.entries, log.finished, log.stopped);
         let _ = edit_md(
             bot.edit_message_text(chat_id, log.message_id, text)
                 .reply_markup(keyboard_for(pending.as_deref())),
@@ -249,27 +287,77 @@ impl ApprovalManager {
     }
 
     /// 本轮结束：给日志消息追加「🏁 本轮结束」尾注；无审批记录的 chat 不做任何事。
+    /// 已停止的轮次不覆盖（「⛔ 已停止」尾注已就位）。
     pub async fn finish_run(&self, bot: &Bot, chat_id: ChatId) {
         let mut logs = self.logs.lock().await;
         let Some(log) = logs.get_mut(&chat_id) else {
             return;
         };
-        if log.entries.is_empty() || log.finished {
+        if log.entries.is_empty() || log.finished || log.stopped {
             return;
         }
         log.finished = true;
-        let (text, pending) = render_log(&log.entries, log.finished);
+        let (text, pending) = render_log(&log.entries, log.finished, log.stopped);
         let _ = edit_md(
             bot.edit_message_text(chat_id, log.message_id, text)
                 .reply_markup(keyboard_for(pending.as_deref())),
         )
         .await;
     }
+
+    /// 该 chat 是否已被用户按下停止按钮
+    pub async fn stop_requested(&self, chat_id: ChatId) -> bool {
+        self.stopped.lock().await.contains_key(&chat_id)
+    }
+
+    /// 清除停止标志（每轮开始时调用；停止只影响正在进行的那一轮）
+    pub async fn clear_stopped(&self, chat_id: ChatId) {
+        self.stopped.lock().await.remove(&chat_id);
+    }
+
+    /// 停止按钮：置位停止标志；若有待审批项，以 Stopped 唤醒等待方
+    /// （hook 收到后返回 stop，立即取消本轮 run）；
+    /// 没有待审批项（模型还在生成）时只置标志——hook 会在下一次工具 dispatch 时终止 run。
+    pub async fn stop(&self, bot: &Bot, chat_id: ChatId) {
+        // 先拿日志锁、再置停止标志，与 request_approval 的加锁顺序保持一致（防死锁）
+        let mut logs = self.logs.lock().await;
+        self.stopped.lock().await.insert(chat_id, true);
+        let Some(log) = logs.get_mut(&chat_id) else {
+            return;
+        };
+        // 日志还是上一轮的：先复位，避免把旧日志消息改成「已停止」
+        if log.finished || log.stopped {
+            log.entries.clear();
+            log.message_id = MessageId(0);
+            log.finished = false;
+            log.stopped = false;
+        }
+        for e in log.entries.iter_mut() {
+            if let Some(id) = e.pending_id.take() {
+                e.decision = Some(Decision::Stopped);
+                let _ = self
+                    .pending
+                    .lock()
+                    .await
+                    .remove(&id)
+                    .is_some_and(|tx| tx.send(Verdict::Stopped).is_ok());
+            }
+        }
+        log.stopped = true;
+        if log.message_id.0 != 0 {
+            let (text, pending) = render_log(&log.entries, log.finished, true);
+            let _ = edit_md(
+                bot.edit_message_text(chat_id, log.message_id, text)
+                    .reply_markup(keyboard_for(pending.as_deref())),
+            )
+            .await;
+        }
+    }
 }
 
 /// 把新审批追加到日志消息（新 chat 或上一轮已结束则新发一条）,
 /// 阻塞等待用户对最新待审批项的点击。
-/// 点「同意」返回 Ok(true),「拒绝」/超时/被取代返回 Ok(false)。
+/// 点「同意」返回 Approved，「拒绝」返回 Denied，超时返回 Timeout，停止按钮返回 Stopped。
 pub async fn request_approval(
     bot: &Bot,
     chat_id: ChatId,
@@ -277,7 +365,11 @@ pub async fn request_approval(
     timeout: Duration,
     tool: &str,
     detail: &str,
-) -> Result<bool, String> {
+) -> Result<Verdict, String> {
+    // 已停止（点击发生在上一条 dispatch 的标志检查之后）：不登记审批、不动卡片
+    if approvals.stop_requested(chat_id).await {
+        return Ok(Verdict::Stopped);
+    }
     let (id, rx) = approvals.register().await;
     tracing::info!(
         "审批请求： chat={} tool={} detail={:?}",
@@ -290,19 +382,28 @@ pub async fn request_approval(
     // 若还有未决定的旧记录（并行工具调用），按「被取代」处理并自动拒绝，免得 agent 卡住等超时
     {
         let mut logs = approvals.logs.lock().await;
+        // 竞态窗口：点停止可能刚在函数开头的标志检查之后发生（并行工具调用时尤其常见）。
+        // 在日志锁下再确认一次：已停止就不登记新条目、不重绘卡片，否则按钮会重新出现
+        if approvals.stopped.lock().await.contains_key(&chat_id) {
+            drop(logs);
+            // 摘掉刚登记的待审批项，避免 sender 泄漏在 pending 表里
+            approvals.expire(&id).await;
+            return Ok(Verdict::Stopped);
+        }
         let log = logs.entry(chat_id).or_insert_with(ChatLog::new);
-        // 上一轮已收尾：新一轮从一条新的日志消息开始
-        if log.finished {
+        // 上一轮已收尾（含已停止）：新一轮从一条新的日志消息开始
+        if log.finished || log.stopped {
             log.entries.clear();
             log.message_id = MessageId(0);
             log.finished = false;
+            log.stopped = false;
         }
         for e in log.entries.iter_mut() {
             if let Some(old_id) = e.pending_id.take() {
                 e.decision = Some(Decision::Superseded);
                 if let Some(tx) = approvals.pending.lock().await.remove(&old_id) {
                     tracing::info!("旧审批被新审批取代，自动按拒绝处理： {old_id}");
-                    let _ = tx.send(false);
+                    let _ = tx.send(Verdict::Denied);
                 }
             }
         }
@@ -323,12 +424,12 @@ pub async fn request_approval(
                     .cloned()
                     .chain(std::iter::once(probe.clone()))
                     .collect();
-                render_log(&combined, false).0.chars().count() > MAX_MSG_LEN
+                render_log(&combined, false, false).0.chars().count() > MAX_MSG_LEN
             });
         if needs_new_message {
             // 冻结当前消息：此刻旧记录已全部决定（待审批的已按「被取代」拒绝），摘掉按钮即可
             if log.message_id.0 != 0 && !log.entries.is_empty() {
-                let (frozen_text, _) = render_log(&log.entries, false);
+                let (frozen_text, _) = render_log(&log.entries, false, false);
                 if let Err(e) = edit_md(
                     bot.edit_message_text(chat_id, log.message_id, frozen_text)
                         .reply_markup(keyboard_for(None)),
@@ -361,7 +462,7 @@ pub async fn request_approval(
             decision: None,
         };
         log.entries.push(entry);
-        let (text, _) = render_log(&log.entries, log.finished);
+        let (text, _) = render_log(&log.entries, log.finished, log.stopped);
         let kb = keyboard_for(Some(&id));
         let sent = if log.message_id.0 == 0 {
             send_md(bot.send_message(chat_id, text).reply_markup(kb)).await
@@ -387,9 +488,9 @@ pub async fn request_approval(
     }
 
     // 超时或 rx 被 drop（sender 没了）都按拒绝处理
-    let approved = match tokio::time::timeout(timeout, rx).await {
+    let verdict = match tokio::time::timeout(timeout, rx).await {
         Ok(Ok(v)) => v,
-        Ok(Err(_)) => false,
+        Ok(Err(_)) => Verdict::Denied,
         Err(_) => {
             tracing::warn!(
                 "审批超时（{}s），按拒绝处理： chat={} tool={}",
@@ -409,7 +510,7 @@ pub async fn request_approval(
                         e.pending_id = None;
                         e.decision = Some(Decision::Timeout);
                     }
-                    let (text, pending) = render_log(&log.entries, log.finished);
+                    let (text, pending) = render_log(&log.entries, log.finished, log.stopped);
                     let _ = edit_md(
                         bot.edit_message_text(chat_id, log.message_id, text)
                             .reply_markup(keyboard_for(pending.as_deref())),
@@ -419,13 +520,17 @@ pub async fn request_approval(
             }
             // 摘掉待审批项，防止迟到的点击命中已超时的审批
             approvals.expire(&id).await;
-            false
+            Verdict::Timeout
         }
     };
-    if !approved {
-        tracing::info!("审批被拒绝： chat={} tool={}", chat_id, tool);
+    if !matches!(verdict, Verdict::Approved) {
+        tracing::info!(
+            "审批未放行（verdict={verdict:?}）： chat={} tool={}",
+            chat_id,
+            tool
+        );
     }
-    Ok(approved)
+    Ok(verdict)
 }
 
 /// 审批钩子（rig `AgentHook`）：每个工具**体**执行前（dispatch 边界）触发，统一做 Telegram 按钮审批。
@@ -451,12 +556,25 @@ impl ApprovalHook {
     }
 }
 
+/// 停止原因（会进入 PromptError::Cancelled 的 reason）
+const STOP_REASON: &str = "用户按下了停止按钮";
+
 impl AgentHook for ApprovalHook {
     async fn on_dispatch(&self, _ctx: &HookContext, event: DispatchEvent<'_>) -> DispatchAction {
         // 非工具调用（补全等 dispatch）不审批，直接放行
         let Some(tool_name) = event.tool_name() else {
             return DispatchAction::proceed();
         };
+        // 用户已按「🛑 停止」：本次工具不执行，且 stop() 直接取消整个 run
+        // （rig 按 Cancelled 拒绝处理，agent 循环立即终止，模型无法继续调工具）
+        if self.approvals.stop_requested(self.chat_id).await {
+            tracing::info!(
+                "停止标志已置位，取消本轮 run： chat={} tool={}",
+                self.chat_id,
+                tool_name
+            );
+            return DispatchAction::stop(STOP_REASON);
+        }
         let args: Value = event
             .tool_args()
             .and_then(|a| serde_json::from_str(a).ok())
@@ -472,8 +590,13 @@ impl AgentHook for ApprovalHook {
         )
         .await
         {
-            Ok(true) => DispatchAction::proceed(),
-            Ok(false) => {
+            Ok(Verdict::Stopped) => DispatchAction::stop(STOP_REASON),
+            // 拿到了决定（同意/超时），但等待期间用户已按停止（竞态）：同样终止
+            Ok(_) if self.approvals.stop_requested(self.chat_id).await => {
+                DispatchAction::stop(STOP_REASON)
+            }
+            Ok(Verdict::Approved) => DispatchAction::proceed(),
+            Ok(_) => {
                 let target = describe_target(tool_name, &args);
                 tracing::info!("{target} 被用户拒绝");
                 DispatchAction::skip(format!(
@@ -666,7 +789,7 @@ mod tests {
         let bot = Bot::new("123:TEST").set_api_url("http://127.0.0.1:1/".parse().unwrap());
         let outcome = mgr.resolve(&bot, ChatId(1), &id, true).await;
         assert_eq!(outcome, ResolveOutcome::Resolved);
-        assert_eq!(rx.await, Ok(true));
+        assert_eq!(rx.await, Ok(Verdict::Approved));
     }
 
     #[test]
@@ -678,7 +801,7 @@ mod tests {
             pending_id: Some("7".into()),
             decision: None,
         });
-        let (text, pending) = render_log(&entries, false);
+        let (text, pending) = render_log(&entries, false, false);
         assert_eq!(pending.as_deref(), Some("7"));
         assert!(text.starts_with("🔧 审批日志"));
         assert!(text.contains("1. ✅ `bash`"));
@@ -690,10 +813,24 @@ mod tests {
     #[test]
     fn render_finished_appends_footer_and_drops_prompt() {
         let entries = vec![decided("bash", "git status")];
-        let (text, pending) = render_log(&entries, true);
+        let (text, pending) = render_log(&entries, true, false);
         assert!(pending.is_none());
         assert!(text.contains("🏁 本轮结束，共 1 次审批"));
         assert!(!text.contains("是否放行？"));
+    }
+
+    #[test]
+    fn render_stopped_shows_stop_footer() {
+        let entries = vec![Entry {
+            tool: "bash".into(),
+            detail: "git status".into(),
+            pending_id: None,
+            decision: Some(Decision::Stopped),
+        }];
+        let (text, pending) = render_log(&entries, false, true);
+        assert!(pending.is_none());
+        assert!(text.contains("⛔ 已停止，共 1 次审批"));
+        assert!(!text.contains("🏁"));
     }
 
     #[tokio::test]
@@ -779,7 +916,7 @@ mod tests {
     fn render_keeps_full_details() {
         // 记录内容全量渲染，不再省略或丢弃
         let entries = vec![decided("bash", &format!("cmd-0\n{}", "x".repeat(5000)))];
-        let (text, pending) = render_log(&entries, false);
+        let (text, pending) = render_log(&entries, false, false);
         assert!(pending.is_none());
         assert!(text.contains("cmd-0"));
         assert!(text.contains(&"x".repeat(5000)));
@@ -808,7 +945,7 @@ mod tests {
                 pending_id: Some("1".into()),
                 decision: None,
             };
-            let (text, _) = render_log(&[entry], false);
+            let (text, _) = render_log(&[entry], false, false);
             assert!(
                 text.chars().count() <= MAX_MSG_LEN,
                 "块渲染结果 {} 字，超出上限",

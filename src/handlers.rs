@@ -15,7 +15,7 @@ use uuid::Uuid;
 
 use crate::{
     AppState,
-    approval::{ResolveOutcome, approval_body},
+    approval::{ResolveOutcome, approval_body, stop_keyboard},
     journal::SessionFile,
     roles,
     send::{edit_md, send_md},
@@ -109,6 +109,8 @@ pub async fn on_message(state: AppState, msg: Message) -> HandlerResult {
 
     // 本轮的 round id:journal 里关联本轮全部消息
     let round_id = Uuid::new_v4();
+    // 清除上一轮残留的停止标志：停止按钮只终止正在进行的那一轮
+    state.approvals.clear_stopped(chat_id).await;
     let agent = state
         .agent_for(chat_id, session.toolout_dir(), msg.from.map(|f| f.id.0))
         .await;
@@ -162,6 +164,24 @@ pub async fn on_message(state: AppState, msg: Message) -> HandlerResult {
             collector.take_final_output()
         }
         StreamTerminal::Error(e) => {
+            if let PromptError::Cancelled {
+                reason,
+                chat_history,
+            } = *e
+            {
+                // 用户按了「🛑 停止」：rig 取消了本轮 run，不是错误
+                tracing::info!("Agent 已停止： chat={} reason={reason}", chat_id);
+                // 定稿占位消息（有中间文本则保留为「📝 …」，并摘掉停止按钮）；
+                // 不再额外发消息，按钮回调的「⛔ 已停止」提示 + 审批卡片的尾注已足够
+                collector.finalize_intermediate().await;
+                record_abnormal_round(&session, round_id, &logged_user_msg).await;
+                // 取消错误携带的历史（未完成的工具调用已被闭合）作为新对话历史，
+                // 下一轮对话不丢上下文
+                let mut map = state.histories.lock().await;
+                map.insert(chat_id, chat_history);
+                state.approvals.clear_stopped(chat_id).await;
+                return Ok(());
+            }
             tracing::error!("Agent 出错： chat={} {e}", chat_id);
             collector.cleanup_empty_placeholder().await;
             send_md(
@@ -461,7 +481,7 @@ async fn record_abnormal_round(session: &SessionFile, round_id: Uuid, user_msg: 
 /// 流的终态：拿到最终响应 / 流出错 / 流结束但没有 FinalResponse（异常）
 enum StreamTerminal {
     Finished,
-    Error(String),
+    Error(Box<PromptError>),
     Ended,
 }
 
@@ -541,7 +561,7 @@ impl StreamCollector {
                 Some(StreamTerminal::Finished)
             }
             Ok(_) => None,
-            Err(e) => Some(StreamTerminal::Error(e.to_string())),
+            Err(e) => Some(StreamTerminal::Error(Box::new(e))),
         }
     }
 
@@ -549,7 +569,14 @@ impl StreamCollector {
     async fn push_text(&mut self, text: String) {
         self.preview.push_str(&text);
         if self.placeholder.is_none() {
-            match send_md(self.bot.send_message(self.chat_id, "🤔 思考中…")).await {
+            // 带「🛑 停止」按钮：模型生成阶段也能停（hook 在下一次工具 dispatch 时终止 run）
+            match send_md(
+                self.bot
+                    .send_message(self.chat_id, "🤔 思考中…")
+                    .reply_markup(stop_keyboard()),
+            )
+            .await
+            {
                 Ok(m) => self.placeholder = Some(m.id),
                 Err(e) => tracing::warn!("占位消息发送失败（下个文本再试）: {e}"),
             }
@@ -582,11 +609,13 @@ impl StreamCollector {
                 if let Err(e) = self.bot.delete_message(self.chat_id, pid).await {
                     tracing::warn!("删除占位消息失败： {e}");
                 }
-            } else if let Err(e) = edit_md(self.bot.edit_message_text(
-                self.chat_id,
-                pid,
-                format!("📝 {}", self.preview),
-            ))
+            } else if let Err(e) = edit_md(
+                self.bot
+                    .edit_message_text(self.chat_id, pid, format!("📝 {}", self.preview))
+                    .reply_markup(InlineKeyboardMarkup {
+                        inline_keyboard: vec![],
+                    }),
+            )
             .await
             {
                 tracing::warn!("中间输出定稿失败： {e}");
@@ -632,16 +661,26 @@ impl StreamCollector {
     /// Telegram 对相同文本的编辑会报错）；没有占位（异常）则新发一条；
     /// 回复为空则删掉占位，避免残留「思考中…」
     async fn write_final(&mut self, reply: &str) -> HandlerResult {
+        // 本轮结束：摘掉占位消息上的停止按钮
+        let no_keyboard = InlineKeyboardMarkup {
+            inline_keyboard: vec![],
+        };
         match self.placeholder {
             Some(pid) if !reply.is_empty() && reply != self.preview_sent => {
                 edit_md(
                     self.bot
-                        .edit_message_text(self.chat_id, pid, reply.to_string()),
+                        .edit_message_text(self.chat_id, pid, reply.to_string())
+                        .reply_markup(no_keyboard),
                 )
                 .await?;
             }
             None if !reply.is_empty() => {
-                send_md(self.bot.send_message(self.chat_id, reply.to_string())).await?;
+                send_md(
+                    self.bot
+                        .send_message(self.chat_id, reply.to_string())
+                        .reply_markup(no_keyboard),
+                )
+                .await?;
             }
             Some(pid) if reply.is_empty() => {
                 let _ = self.bot.delete_message(self.chat_id, pid).await;
@@ -699,6 +738,33 @@ pub async fn on_callback(state: AppState, q: CallbackQuery) -> HandlerResult {
             .await;
         return Ok(());
     };
+
+    // 「🛑 停止」按钮：置位停止标志并取消本轮 run。
+    // 有待审批时唤醒等待方（hook 返回 stop，agent 循环立即终止）；
+    // 没有待审批（模型还在生成）时，hook 会在下一次工具 dispatch 时终止 run
+    if action == "stop" {
+        let Some(chat_id) = q
+            .message
+            .as_ref()
+            .and_then(|m| m.regular_message())
+            .map(|m| m.chat.id)
+        else {
+            let _ = state
+                .bot
+                .answer_callback_query(q.id.clone())
+                .text("⚠️ 无法识别会话")
+                .await;
+            return Ok(());
+        };
+        state.approvals.stop(&state.bot, chat_id).await;
+        tracing::info!("停止按钮被按下： chat={chat_id}");
+        let _ = state
+            .bot
+            .answer_callback_query(q.id.clone())
+            .text("⛔ 已停止")
+            .await;
+        return Ok(());
+    }
 
     let approve = match action {
         "approve" => true,
