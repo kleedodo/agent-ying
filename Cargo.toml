@@ -2,7 +2,7 @@
 name = "agent-ying"
 version = "0.1.1"
 edition = "2024"
-license = "MIT"
+license-file = "LICENSE"
 
 [dependencies]
 rig = "0.45"                                     # 默认 feature 已启用 rustls

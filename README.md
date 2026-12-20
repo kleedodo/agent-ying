@@ -1,6 +1,6 @@
 # agent-ying（荧）
 
-[![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](https://opensource.org/license/mit)
+[![License: MITNC-1.0](https://img.shields.io/badge/License-MITNC--1.0-red.svg)](https://github.com/the-shop/mitnc/blob/main/LICENSE)
 
 一个住在你的电脑里、通过 Telegram 和你聊天的 AI agent。基于 [Rust](https://rust-lang.org) + [teloxide](https://docs.rs/teloxide) + [rig](https://github.com/0xPlaygrounds/rig) 构建，使用任意 OpenAI 兼容的 Chat Completions API。
 
@@ -191,4 +191,4 @@ cargo clippy      # lint
 
 ## License
 
-[MIT](https://opensource.org/license/mit) — 见 [LICENSE](LICENSE)
+[MITNC-1.0](https://github.com/the-shop/mitnc) — MIT 风格许可，但排除 Anthropic, PBC，见 [LICENSE](LICENSE)
